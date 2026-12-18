@@ -18,6 +18,7 @@ import soundfile as sf
 
 from ..analysis.analyzer import TrackAnalysis
 from ..audio.io import ATEMPO_LEAD, CHANNELS, SAMPLE_RATE, decode, time_stretch
+from ..mixing.moments import TAIL_BARS
 from ..mixing.plan import ECHO_TAIL_BARS, Layout, Transition, Window, layout
 from . import dsp
 
@@ -109,8 +110,30 @@ def _apply_window(deck: np.ndarray, deck_start: int, w: Window, tr: Transition, 
     deck[a:b] = dsp.apply_eq_and_gain(seg, env["vol"], env["low"], env["mid"], env["high"])
 
 
+def _apply_song_effects(deck: np.ndarray, deck_start: int, t: TrackAnalysis, pl, effects) -> None:
+    """In-song DJ effects (see mixing/moments.py). Only applied when the whole effect, with the
+    audio it needs, lies inside this deck (transition previews don't include them)."""
+    for e in effects:
+        a = _s(pl.src_to_out(t.bar_time(e.bar - e.bars))) - deck_start
+        b = _s(pl.src_to_out(t.bar_time(e.bar))) - deck_start
+        beat = (b - a) // (4 * max(e.bars, 1))      # the real beat here, from the beat grid
+        tail = TAIL_BARS.get(e.type, 0) * 4 * beat
+        if a < 0 or b + tail > len(deck) or beat < _s(0.2):
+            continue
+        seg = deck[a:b]
+        if e.type == "filter_build":
+            deck[a:b] = dsp.filter_build(seg)
+        elif e.type == "lowpass_dip":
+            deck[a:b] = dsp.lowpass_dip(seg)
+        elif e.type == "beat_roll":
+            deck[a:b] = dsp.beat_roll(seg, beat)
+        elif e.type == "echo_throw":
+            deck[b:b + tail] += dsp.echo_throw(seg, beat, tail)
+
+
 def build_deck(tracks: list[TrackAnalysis], transitions: list[Transition], lay: Layout, i: int,
-               region: tuple[float, float] | None = None, cache: SourceCache | None = None) -> tuple[int, np.ndarray]:
+               region: tuple[float, float] | None = None, cache: SourceCache | None = None,
+               song_effects=None) -> tuple[int, np.ndarray]:
     """Render song i as it sounds in the mix (optionally only inside `region`, seconds).
 
     Returns (start sample on the mix timeline, audio).
@@ -144,6 +167,9 @@ def build_deck(tracks: list[TrackAnalysis], transitions: list[Transition], lay: 
             lo, hi = max(o0, start), min(o1, start + len(deck) - tail_len)
             deck[lo - start: hi - start] += seg[lo - o0: hi - o0]
     deck *= np.float32(10 ** (pl.gain_db / 20))
+    mine = [e for e in (song_effects or []) if e.track == i]
+    if mine:
+        _apply_song_effects(deck, start, t, pl, mine)
 
     if i > 0 and i - 1 < len(lay.windows):
         _apply_window(deck, start, lay.windows[i - 1], transitions[i - 1], "B")
@@ -204,7 +230,7 @@ def render_transition(tracks: list[TrackAnalysis], transitions: list[Transition]
 
 
 def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_wav: str | os.PathLike,
-               progress=None, cache: SourceCache | None = None) -> Layout:
+               progress=None, cache: SourceCache | None = None, song_effects=None) -> Layout:
     """Render the full mix to a 24-bit WAV file."""
     cache = cache or SourceCache(size=2)
     lay = layout(tracks, transitions)
@@ -220,7 +246,7 @@ def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_w
         for i in range(len(tracks)):
             if progress:
                 progress(0.05 + 0.8 * i / len(tracks), f"Rendering song {i + 1} of {len(tracks)}")
-            start, deck = build_deck(tracks, transitions, lay, i, None, cache)
+            start, deck = build_deck(tracks, transitions, lay, i, None, cache, song_effects)
             end = min(start + len(deck), total)
             buf[start:end] += deck[:end - start]
             last = max(last, end)

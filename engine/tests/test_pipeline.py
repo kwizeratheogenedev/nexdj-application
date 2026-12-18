@@ -126,3 +126,48 @@ def test_regenerate_changes_transition(songs):
     # timeline stays consistent
     lay = layout(ordered, plan.transitions)
     assert lay.placements[1].out_start < lay.placements[0].out_end + 30
+
+
+def test_song_effects(tmp_path):
+    """DJ effects inside songs: spaced as asked, away from transitions, and really rendered."""
+    from nexdj.render import dsp
+    from nexdj.render.renderer import build_deck
+
+    # each effect works on real-sized audio and keeps it finite and level
+    beat = int(0.5 * SR)
+    x = (np.random.default_rng(0).standard_normal((beat * 16, 2)) * 0.1).astype(np.float32)
+    for y in (dsp.filter_build(x), dsp.lowpass_dip(x), dsp.beat_roll(x, beat)):
+        assert y.shape == x.shape and np.isfinite(y).all() and np.abs(y).max() < 1.0
+    assert dsp.echo_throw(x, beat, beat * 8).shape == (beat * 8, 2)
+
+    paths = []
+    for k, (bpm, chord) in enumerate([(120.0, A_MINOR), (122.0, E_MINOR), (121.0, A_MINOR)]):
+        p = tmp_path / f"s{k}.wav"
+        make_song(p, bpm, chord, seconds=240.0, seed=k)
+        paths.append(p)
+    tracks = [analyze_file(p) for p in paths]
+    ordered, plan = create_mix(tracks, MixSettings(style="house", song_effects="lots", keep_order=True))
+    assert plan.song_effects, "expected in-song effects on a 12-minute mix"
+    d = describe(ordered, plan)
+    moments = sorted([t["start"] for t in d["transitions"]] + [e["at"] for e in d["effects"]])
+    assert min(np.diff(moments)) >= 45 * 0.75 - 1        # 'lots' = every 45-90 s
+    for e in d["effects"]:
+        for t in d["transitions"]:
+            assert not (t["start"] - 10 < e["at"] < t["end"] + 10), "effect too close to a transition"
+
+    # rendering applies them: the deck around an effect differs from the plain deck
+    off = MixSettings(style="house", song_effects="off", keep_order=True)
+    assert create_mix(tracks, off)[1].song_effects == []
+    e = plan.song_effects[0]
+    lay = layout(ordered, plan.transitions)
+    _, plain = build_deck(ordered, plan.transitions, lay, e.track)
+    start, fx = build_deck(ordered, plan.transitions, lay, e.track, song_effects=[e])
+    t = ordered[e.track]
+    a = int(lay.placements[e.track].src_to_out(t.bar_time(e.bar - e.bars)) * SR) - start
+    b = int(lay.placements[e.track].src_to_out(t.bar_time(e.bar)) * SR) - start
+    assert np.abs(fx[:a] - plain[:a]).max() < 1e-6                     # untouched before it
+    assert np.abs(fx[a:b + 2 * 4 * beat] - plain[a:b + 2 * 4 * beat]).max() > 1e-3   # changed in it
+    # plans survive a save/load round trip
+    from nexdj.mixing.mixer import MixPlan
+    again = MixPlan.from_dict(plan.to_dict())
+    assert [x.to_dict() for x in again.song_effects] == [x.to_dict() for x in plan.song_effects]

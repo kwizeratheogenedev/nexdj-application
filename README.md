@@ -73,6 +73,7 @@ Data (analysis cache, projects, renders) lives in `.data/` when running from sou
 - Song ordering by tempo, key and energy journey.
 - Transitions: EQ blend with bass swap, filter sweep, crossfade, and echo out + drop.
   Each one is placed on phrase boundaries and comes with a written reason.
+- DJ effects inside the songs (setting "DJ effects in songs", default every 1–3 minutes): echo throw, filter build, beat roll and breakdown dip, placed on phrase starts away from transitions and chosen to suit the spot (echo on a line ending, rolls where no vocal is cut) and the style.
 - Beatmatching: the incoming song is time-stretched so it locks to the outgoing
   song's bars, then glides back to its own tempo.
 - AI quality check: every transition is rendered and measured for beat offset,

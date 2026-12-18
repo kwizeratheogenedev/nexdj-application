@@ -125,3 +125,77 @@ class Limiter:
         self.g_prev = float(gains[-1]) if nb else self.g_prev
         self.prev_peak = float(peaks[nb - 1]) if nb else self.prev_peak
         return np.clip(x * env[:, None], -1.0, 1.0)
+
+
+# ---- in-song DJ effects ------------------------------------------------------------------
+# Each works on the audio of a few bars ending exactly at a phrase start ("the drop") and
+# returns audio of the same length; echo_throw also returns a tail that rings past the drop.
+
+def _smooth(x: np.ndarray) -> np.ndarray:
+    x = np.clip(x, 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def filter_build(x: np.ndarray, peak_hz: float = 1200.0, lift_db: float = 2.0) -> np.ndarray:
+    """Rising high-pass sweep over x that thins the music out, with a small volume lift,
+    so the full-range drop after x hits harder."""
+    n_ctl = len(x) // CONTROL + 2
+    p = np.linspace(0, 1, n_ctl)
+    cut = 25 * (peak_hz / 25) ** (p ** 1.6)
+    wet = sweep_filter(x, "highpass", cut)
+    m = control_to_samples(np.clip(p * 12, 0, 1), len(x))[:, None]   # fade in to avoid a click
+    gain = control_to_samples(10 ** (lift_db * p ** 2 / 20), len(x))[:, None]
+    return (x * (1 - m) + wet * m) * gain
+
+
+def lowpass_dip(x: np.ndarray, floor_hz: float = 350.0) -> np.ndarray:
+    """Low-pass closes over the first two thirds (the music goes 'underwater'), then opens
+    fully again just before the drop."""
+    n_ctl = len(x) // CONTROL + 2
+    p = np.linspace(0, 1, n_ctl)
+    down = _smooth(p / 0.6)
+    up = _smooth((p - 0.8) / 0.2)
+    depth = down * (1 - up)
+    cut = 19000 * (floor_hz / 19000) ** depth
+    wet = sweep_filter(x, "lowpass", cut)
+    m = control_to_samples(np.clip(depth * 8, 0, 1), len(x))[:, None]
+    return x * (1 - m) + wet * m
+
+
+def beat_roll(x: np.ndarray, beat_len: int) -> np.ndarray:
+    """The last bar of a phrase rolls: beats 1-2 play, beat 3 repeats a half-beat, beat 4
+    repeats quarter- then eighth-beats of beat 3, rising in pitch-free 'stutter' into the drop."""
+    y = x.copy()
+    bar = 4 * beat_len
+    if len(x) < bar:
+        if len(x) < 3.5 * beat_len:
+            return y
+        bar, beat_len = len(x), len(x) // 4     # bar from the grid is a hair shorter: use it
+    s = len(x) - bar                       # start of the last bar
+    slice_at = s + 2 * beat_len            # beat 3 of the last bar
+    pieces = [(2 * beat_len, beat_len // 2, 2), (3 * beat_len, beat_len // 4, 2), (3 * beat_len + beat_len // 2, beat_len // 8, 4)]
+    fade_n = max(32, beat_len // 64)
+    win = np.ones(1, np.float32)
+    for offset, length, reps in pieces:
+        src = x[slice_at:slice_at + length].copy()
+        win = np.ones(length, np.float32)
+        win[:fade_n] = np.linspace(0, 1, fade_n)
+        win[-fade_n:] = np.linspace(1, 0, fade_n)
+        src *= win[:, None]
+        for k in range(reps):
+            a = s + offset + k * length
+            y[a:a + length] = src[: max(0, min(length, len(y) - a))]
+    # thin the roll out a little as it speeds up, then the drop restores everything
+    tail = y[s + 2 * beat_len:]
+    n_ctl = len(tail) // CONTROL + 2
+    cut = 25 * (600 / 25) ** np.linspace(0, 1, n_ctl) ** 2
+    y[s + 2 * beat_len:] = sweep_filter(tail, "highpass", cut)
+    return y
+
+
+def echo_throw(x: np.ndarray, beat_len: int, tail_len: int, level_db: float = -3.0) -> np.ndarray:
+    """Echo of the last beat of x (typically the end of a sung line) that repeats every
+    3/4 beat and rings over the start of the next phrase. Returns only the tail to add."""
+    last = x[max(len(x) - beat_len, 0):]
+    tail = echo_tail(last, beat_len, tail_len, feedback=0.5, delay_beats=0.75)
+    return tail * np.float32(10 ** (level_db / 20))

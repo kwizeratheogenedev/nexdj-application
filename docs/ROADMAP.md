@@ -18,5 +18,5 @@
 Status: M1–M5 built 2026-12-11. M8 built 2026-12-11: Tauri shell, PyInstaller engine, NSIS installer.
 The installer bundles an LGPL v3 FFmpeg (BtbN build) with its licence and source notice.
 Still open for M8: code signing, and a check on a clean PC.
-M6 started 2026-12-18 (rumba + bongo flava tested, see docs/M6_NOTES.md); still needs listening
+M6 started 2026-12-18 (rumba + bongo flava tested and listened to; DJ effects inside songs added, see docs/M6_NOTES.md); still needs listening
 notes and Amapiano / House / Hip-Hop songs.

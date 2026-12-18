@@ -5,12 +5,13 @@ import { isDesktop, listenForDrops, pickFolder, pickSongs, revealFile } from "./
 
 const DEFAULT_SETTINGS = {
   style: "club", energy: "gradual", transition_length: "auto", vocals: "auto",
-  effects: "professional", target_minutes: null,
+  effects: "professional", song_effects: "1-3", target_minutes: null,
 };
 
 const ENERGY_LABELS = { low: "Low", gradual: "Gradual build", medium: "Medium", high: "High", maximum: "Maximum", wave: "Waves" };
 const VOCAL_LABELS = { auto: "Automatic", avoid: "Avoid vocal clashes", instrumental: "Prefer instrumental blends", vocal: "Vocal-to-vocal OK" };
 const EFFECT_LABELS = { minimal: "Minimal", professional: "Professional", creative: "Creative", heavy: "Heavy" };
+const SONG_FX_LABELS = { off: "Off", few: "A few (every 3–5 min)", "1-3": "Every 1–3 minutes", lots: "Lots (every 45–90 s)" };
 const LENGTH_LABELS = { auto: "Style default", short: "Short (8 bars)", medium: "Medium (16 bars)", long: "Long (32 bars)" };
 const GRADE_CLASS = { Excellent: "g-ex", Good: "g-good", "Needs improvement": "g-warn", Poor: "g-bad" };
 
@@ -226,6 +227,9 @@ export default function ProjectView({ id, options, onBack }) {
               {[15, 30, 45, 60, 90].map((m) => <option key={m} value={m}>{m} minutes</option>)}
             </select>
           </div>
+          <div className="field"><span>DJ effects in songs</span>
+            <select value={settings.song_effects} onChange={set("song_effects")}>{(options.song_effects || ["off", "few", "1-3", "lots"]).map((v) => <option key={v} value={v}>{SONG_FX_LABELS[v] || v}</option>)}</select>
+          </div>
           {advanced && <>
             <div className="field"><span>Transition length</span>
               <select value={settings.transition_length} onChange={set("transition_length")}>{options.lengths.map((l) => <option key={l} value={l}>{LENGTH_LABELS[l]}</option>)}</select>
@@ -303,6 +307,21 @@ export default function ProjectView({ id, options, onBack }) {
             ))}
           </div>
 
+          {tl.effects?.length > 0 && (
+            <details className="fx-list" open={advanced}>
+              <summary>DJ effects in the songs ({tl.effects.length})</summary>
+              <ul>
+                {tl.effects.map((e, i) => (
+                  <li key={i}>
+                    <button className="linkish" disabled={!project.render} title={project.render ? "Play from just before this effect" : "Render the mix to listen"}
+                      onClick={() => seek(Math.max(0, e.start - 4), true)}>▶ {fmtTime(e.at)}</button>
+                    <b>{e.label}</b> <span className="muted">in {e.song}</span>
+                    <div className="tc-why">{e.reason}</div>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           {advanced && (
             <OrderEditor tl={tl} byFp={byFp} disabled={working} onApply={(ids) => createMix(ids)} />
           )}

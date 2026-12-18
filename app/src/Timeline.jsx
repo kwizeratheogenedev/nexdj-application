@@ -35,7 +35,7 @@ export default function Timeline({ id, timeline, tracks, playhead, selected, onS
     }
   }, [timeline, tracks, id]);
 
-  const height = TOP + LANE_H * 2 + 10;
+  const height = TOP + LANE_H * 2 + 14;
   const scale = width / Math.max(timeline.duration, 1);
 
   useEffect(() => {
@@ -97,6 +97,21 @@ export default function Timeline({ id, timeline, tracks, playhead, selected, onS
       g.fillText(`${i + 1}. ${s.title}`, x0 + 6, y + 16);
       g.restore();
     });
+
+    // in-song DJ effects: a small marker where each one lands
+    g.font = "10px system-ui";
+    for (const e of timeline.effects || []) {
+      const x = e.at * scale, x0 = e.start * scale;
+      g.fillStyle = "rgba(255, 200, 87, 0.35)";
+      g.fillRect(x0, TOP + LANE_H * 2 + 2, Math.max(x - x0, 2), 4);
+      g.fillStyle = "#ffc857";
+      g.beginPath();
+      g.moveTo(x, TOP + LANE_H * 2 + 1);
+      g.lineTo(x + 4, TOP + LANE_H * 2 + 5);
+      g.lineTo(x, TOP + LANE_H * 2 + 9);
+      g.lineTo(x - 4, TOP + LANE_H * 2 + 5);
+      g.fill();
+    }
 
     if (playhead != null) {
       g.fillStyle = "#ff4d6d";

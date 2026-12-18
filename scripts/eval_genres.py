@@ -123,7 +123,7 @@ def main():
             from nexdj.audio.io import encode_mp3
             from nexdj.render.renderer import render_mix
             wav = out / f"{name}.wav"
-            render_mix(ordered, plan.transitions, wav)
+            render_mix(ordered, plan.transitions, wav, song_effects=plan.song_effects)
             encode_mp3(wav, out / f"{name}.mp3")
             wav.unlink()
             mix["mp3"] = str(out / f"{name}.mp3")

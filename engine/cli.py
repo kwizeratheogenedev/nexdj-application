@@ -57,7 +57,7 @@ def cmd_mix(args):
             print(f"     ! {issue}")
     out = Path(args.out)
     t = time.time()
-    render_mix(ordered, plan.transitions, out.with_suffix(".wav"), _progress)
+    render_mix(ordered, plan.transitions, out.with_suffix(".wav"), _progress, song_effects=plan.song_effects)
     print(f"Rendered {out.with_suffix('.wav')} in {time.time() - t:.1f}s")
     if args.mp3:
         encode_mp3(out.with_suffix(".wav"), out.with_suffix(".mp3"))

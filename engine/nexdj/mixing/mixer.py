@@ -7,6 +7,7 @@ from ..analysis.analyzer import TrackAnalysis
 from ..quality.checker import evaluate, grade
 from ..render.renderer import SourceCache, render_transition
 from .ordering import order_tracks
+from .moments import SongEffect, plan_song_effects
 from .plan import Transition, body_start_bar, candidates, desired_end_bars, layout
 from .styles import MixSettings
 
@@ -21,15 +22,23 @@ class MixPlan:
     transitions: list[Transition]
     quality: float | None = None
     log: list[str] = field(default_factory=list)
+    song_effects: list[SongEffect] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"order": self.order, "settings": self.settings, "quality": self.quality, "log": self.log,
-                "transitions": [t.to_dict() for t in self.transitions]}
+                "transitions": [t.to_dict() for t in self.transitions],
+                "song_effects": [e.to_dict() for e in self.song_effects]}
 
     @classmethod
     def from_dict(cls, d: dict) -> "MixPlan":
         return cls(order=d["order"], settings=d["settings"], quality=d.get("quality"), log=d.get("log", []),
-                   transitions=[Transition.from_dict(t) for t in d["transitions"]])
+                   transitions=[Transition.from_dict(t) for t in d["transitions"]],
+                   song_effects=[SongEffect.from_dict(e) for e in d.get("song_effects", [])])
+
+    def refresh_song_effects(self, tracks: list[TrackAnalysis]) -> None:
+        """Re-place the in-song effects (after the transitions changed)."""
+        settings = MixSettings.from_dict(self.settings)
+        self.song_effects = plan_song_effects(tracks, self.transitions, layout(tracks, self.transitions), settings)
 
 
 def _distinct(cands: list[Transition], limit: int) -> list[Transition]:
@@ -117,6 +126,9 @@ def create_mix(tracks: list[TrackAnalysis], settings: MixSettings, progress=None
         transitions.append(_choose(ordered, transitions, i, cands, cache, log))
     plan = MixPlan([t.fingerprint for t in ordered], settings.to_dict(), transitions, log=log)
     plan.quality = overall(plan)
+    plan.refresh_song_effects(ordered)
+    if plan.song_effects:
+        log.append(f"Added {len(plan.song_effects)} DJ effects inside the songs")
     if progress:
         progress(1.0, "Mix ready")
     return ordered, plan
@@ -160,6 +172,7 @@ def regenerate(tracks: list[TrackAnalysis], plan: MixPlan, idx: int, cache: Sour
     trs[idx] = new
     _repair_after(tracks, trs, idx, settings, cache, log)
     plan.quality = overall(plan)
+    plan.refresh_song_effects(tracks)
     return plan
 
 
@@ -193,5 +206,14 @@ def describe(tracks: list[TrackAnalysis], plan: MixPlan) -> dict:
         d.update(index=i, start=round(w.t0, 3), end=round(w.t1, 3), grade=grade(t.score),
                  from_title=tracks[i].title, to_title=tracks[i + 1].title)
         trs.append(d)
+    fx = []
+    for e in plan.song_effects:
+        if not 0 <= e.track < len(tracks):
+            continue
+        t, pl = tracks[e.track], lay.placements[e.track]
+        d = e.to_dict()
+        d.update(start=round(pl.src_to_out(t.bar_time(e.bar - e.bars)), 3), at=round(pl.src_to_out(t.bar_time(e.bar)), 3),
+                 song=t.title)
+        fx.append(d)
     return {"duration": round(lay.duration, 2), "quality": plan.quality, "songs": songs, "transitions": trs,
-            "settings": plan.settings, "log": plan.log[-30:]}
+            "effects": fx, "settings": plan.settings, "log": plan.log[-30:]}

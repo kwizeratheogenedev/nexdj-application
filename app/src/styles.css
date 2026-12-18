@@ -134,3 +134,12 @@ h3 { font-size: 14px; margin: 16px 0 8px; }
 .dz-buttons { display: flex; gap: 8px; justify-content: center; margin-top: 10px; }
 .saved { color: var(--ok); font-size: 13px; }
 code { background: #ffffff12; padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+
+/* in-song DJ effects list */
+.fx-list { margin-top: 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+.fx-list summary { cursor: pointer; font-weight: 600; }
+.fx-list ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.fx-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.fx-list li .tc-why { flex-basis: 100%; }
+.linkish { background: none; border: none; color: #ffc857; padding: 0; cursor: pointer; font: inherit; font-variant-numeric: tabular-nums; }
+.linkish:disabled { color: var(--muted); cursor: default; }

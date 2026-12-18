@@ -77,3 +77,21 @@ vocal get cut, is the level steady, does it sound like a DJ did it?
   style prefers plain crossfades; an EQ bass swap would be cleaner but changes the style's feel.
   Decide after listening.
 - Amapiano, House and Hip-Hop are untested.
+
+## Added after listening: DJ effects inside the songs
+
+Request after the first listen: "add more DJ effects between 1 and 3 minutes". The mixer now
+places effects inside each song so a DJ moment (effect or transition) happens every 1–3 minutes.
+
+- Code: `engine/nexdj/mixing/moments.py` (placement), `engine/nexdj/render/dsp.py`
+  (`echo_throw`, `filter_build`, `beat_roll`, `lowpass_dip`), applied per deck in `renderer.build_deck`.
+- Each effect ends on a phrase start (the "drop"), stays 8 bars from transitions and song
+  edges, and keeps at least ¾ of the minimum gap before the next transition.
+- The type is picked for the spot: echo throw where a vocal line ends, beat roll only where no
+  vocal is cut, filter build / dip where energy rises after. Styles weight the types (rumba
+  favours echo throws and dips; house favours builds and rolls). Placement is deterministic.
+- Setting `song_effects`: `off`, `few` (3–5 min), `1-3` (default), `lots` (45–90 s).
+- Results: bongo 7 effects + 3 transitions in 20:24; rumba 45 effects + 18 transitions in
+  114:16. Mix quality scores unchanged (89.8 / 92.4); audio before the first effect is
+  bit-identical to the version without effects.
+- Listening sheet with every effect time: `test-output/m6/with-effects/LISTENING.md`.

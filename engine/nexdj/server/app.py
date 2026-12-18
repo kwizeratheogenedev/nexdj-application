@@ -20,7 +20,7 @@ from ..analysis.analyzer import AnalysisCache, TrackAnalysis
 from ..audio.io import SUPPORTED_EXTENSIONS, encode_mp3, write_wav
 from ..jobs import JobManager
 from ..mixing.mixer import MixPlan, create_mix, describe, overall, regenerate
-from ..mixing.styles import ENERGY_CURVES, STYLES, TYPE_LABELS, MixSettings
+from ..mixing.styles import ENERGY_CURVES, SONG_FX_GAPS, STYLES, TYPE_LABELS, MixSettings
 from ..paths import data_dir
 from ..project import ProjectStore, safe_name
 from ..quality.checker import grade
@@ -102,6 +102,7 @@ def options():
         "energy": list(ENERGY_CURVES),
         "vocals": ["auto", "avoid", "instrumental", "vocal"],
         "effects": ["minimal", "professional", "creative", "heavy"],
+        "song_effects": list(SONG_FX_GAPS),
         "lengths": ["auto", "short", "medium", "long"],
         "transition_types": TYPE_LABELS,
         "formats": list(sorted(e.lstrip(".") for e in SUPPORTED_EXTENSIONS)),
@@ -493,7 +494,8 @@ def render(pid: str):
         plan = MixPlan.from_dict(p["plan"])
         rdir = store.path(pid) / "renders"
         wav = rdir / "mix.wav"
-        render_mix(tracks, plan.transitions, wav, lambda x, m: progress(x * 0.85, m), SourceCache(size=2))
+        render_mix(tracks, plan.transitions, wav, lambda x, m: progress(x * 0.85, m), SourceCache(size=2),
+                   song_effects=plan.song_effects)
         progress(0.9, "Making preview MP3")
         encode_mp3(wav, rdir / "mix.mp3", bitrate="192k")
         info = {"wav": "mix.wav", "mp3": "mix.mp3", "rendered": time.time(), "quality": overall(plan)}
