@@ -14,12 +14,13 @@ import pyloudnorm
 from ..audio.io import SAMPLE_RATE, decode
 from .key import detect_key
 
-ANALYSIS_VERSION = 5
+ANALYSIS_VERSION = 6
 ANALYSIS_SR = 22050
 HOP = 512
 PHRASE_BARS = 8
 TARGET_LUFS = -14.0
 MIN_BPM, MAX_BPM = 70.0, 180.0
+HALF_BEAT_KICK_RATIO = 2.5
 
 
 @dataclass
@@ -199,9 +200,12 @@ def analyze_file(path: str | os.PathLike, progress=None) -> TrackAnalysis:
         return np.maximum.reduce([env[np.clip(f + d, 0, len(env) - 1)] for d in (-1, 0, 1)])
 
     # Trackers sometimes lock onto off-beats (hi-hats). Kicks/bass sit on the beat:
-    # if they are stronger half-way between our beats, shift the grid by half a beat.
+    # if they are much stronger half-way between our beats, shift the grid by half a beat.
+    # Only a big ratio counts: afrobeats / bongo flava kicks are syncopated (ratio ~1.6-1.9 on
+    # correctly tracked songs, with the claps on our beats), while a grid locked to hi-hats
+    # over a four-on-the-floor kick reads ~5.
     half = 30.0 / bpm
-    if at(low_onset, beats + half).mean() > 1.3 * at(low_onset, beats).mean():
+    if at(low_onset, beats + half).mean() > HALF_BEAT_KICK_RATIO * at(low_onset, beats).mean():
         beats = beats + half
         warnings.append("Beat grid shifted half a beat to follow the kick drum.")
     beats = _extend_grid(beats, duration)

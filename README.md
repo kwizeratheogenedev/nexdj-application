@@ -83,13 +83,14 @@ Data (analysis cache, projects, renders) lives in `.data/` when running from sou
   transition, regenerate, change type or length, lock, reorder, remove songs.
 - Full render (24-bit WAV, peak limited) and export to WAV or MP3 (128–320k).
 
-See `docs/TECH_STACK.md` (licences), `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
+See `docs/TECH_STACK.md` (licences), `docs/ARCHITECTURE.md`, `docs/ROADMAP.md` and `docs/M6_NOTES.md`
+(real-music test pass; re-run with `scripts\eval_genres.py`).
 
 ## Known limits (next milestones)
 
 - Vocal detection is a heuristic. Demucs stems (M9) will make it reliable.
-- The beat tracker is librosa's. Swung or live recordings (e.g. rumba) can drift.
-- The beat-offset check can't always judge songs with sparse percussion.
+- The beat tracker is librosa's. Downbeats (beat 1 of the bar) are often uncertain; see `docs/M6_NOTES.md`.
+- The beat-offset check reports when it can't judge a transition (dense or sparse rhythm) instead of guessing.
 - The time-stretcher is FFmpeg `atempo`. Signalsmith Stretch is planned for higher quality.
 - The installer is not code-signed yet, so Windows SmartScreen warns on first run.
 - The installer is 121 MB (about 425 MB once installed); it can be trimmed later.

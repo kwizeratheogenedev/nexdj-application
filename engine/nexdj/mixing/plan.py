@@ -216,7 +216,7 @@ def candidates(a: TrackAnalysis, b: TrackAnalysis, settings: MixSettings, prev: 
                         # B should land on something strong; A should not be cut mid-vocal phrase
                         b_hit = _mean(b.bar_energy, bi, bi + 2)
                         a_voc = _mean(a.bar_vocal, s - 1, s)
-                        score += 0.3 * b_hit - 0.4 * a_voc * vocal_w
+                        score += 0.3 * b_hit - 1.0 * a_voc * vocal_w
                         # A DJ blends when the tempos allow it; an echo-out then is a stylistic choice.
                         if can_beatmatch:
                             score -= 0.45

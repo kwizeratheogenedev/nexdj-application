@@ -63,16 +63,32 @@ def decode(path: str | os.PathLike, sr: int = SAMPLE_RATE, mono: bool = False) -
     return audio.copy() if mono else audio.reshape(-1, ch).copy()
 
 
-def time_stretch(audio: np.ndarray, ratio: float, out_len: int, sr: int = SAMPLE_RATE) -> np.ndarray:
+# FFmpeg's atempo drops the first half of its 2048-sample analysis window, so its output starts
+# ~1024 input samples late (content arrives ~23 ms early). Measured with click tracks at ratios
+# 0.88-1.12: shift = 1024 / ratio output samples within +-1 ms. Feeding exactly this much lead-in
+# audio puts the real start back at output sample 0.
+ATEMPO_LEAD = 1024
+
+
+def time_stretch(audio: np.ndarray, ratio: float, out_len: int, sr: int = SAMPLE_RATE,
+                 lead: int = 0) -> np.ndarray:
     """Change tempo by `ratio` (>1 = faster) without changing pitch, then force exact length.
 
-    Uses FFmpeg's `atempo` (WSOLA). Exact output length lets beats land sample-accurately.
+    Uses FFmpeg's `atempo` (WSOLA). `lead` = samples of audio before the real start that the
+    caller included (up to ATEMPO_LEAD; silence is added for the rest), which removes atempo's
+    timing shift. Exact output length lets beats land sample-accurately.
     """
     if out_len <= 0:
         return np.zeros((0, CHANNELS), np.float32)
+    lead = int(min(max(lead, 0), len(audio)))
     if abs(ratio - 1.0) < 1e-4:
-        out = audio
+        out = audio[lead:]
     else:
+        if lead > ATEMPO_LEAD:
+            audio, lead = audio[lead - ATEMPO_LEAD:], ATEMPO_LEAD
+        if lead < ATEMPO_LEAD:
+            audio = np.concatenate([np.zeros((ATEMPO_LEAD - lead, audio.shape[1]), np.float32),
+                                    audio.astype(np.float32)])
         filters = []
         r = ratio
         while r > 2.0:  # atempo accepts 0.5..100 but quality is best near 1; chain for extremes

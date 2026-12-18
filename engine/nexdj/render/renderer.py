@@ -17,7 +17,7 @@ import numpy as np
 import soundfile as sf
 
 from ..analysis.analyzer import TrackAnalysis
-from ..audio.io import CHANNELS, SAMPLE_RATE, decode, time_stretch
+from ..audio.io import ATEMPO_LEAD, CHANNELS, SAMPLE_RATE, decode, time_stretch
 from ..mixing.plan import ECHO_TAIL_BARS, Layout, Transition, Window, layout
 from . import dsp
 
@@ -138,7 +138,9 @@ def build_deck(tracks: list[TrackAnalysis], transitions: list[Transition], lay: 
             seg = src[s0 + (lo - o0): s0 + (hi - o0)]
             deck[lo - start: lo - start + len(seg)] += seg
         else:
-            seg = time_stretch(src[s0:s1], c.ratio, o1 - o0)
+            # lead-in for atempo's timing shift, and a little extra tail so the end isn't starved
+            lead = min(ATEMPO_LEAD, s0)
+            seg = time_stretch(src[s0 - lead: min(s1 + 4096, len(src))], c.ratio, o1 - o0, lead=lead)
             lo, hi = max(o0, start), min(o1, start + len(deck) - tail_len)
             deck[lo - start: hi - start] += seg[lo - o0: hi - o0]
     deck *= np.float32(10 ** (pl.gain_db / 20))
@@ -167,6 +169,7 @@ class TransitionAudio:
     deck_a: np.ndarray
     deck_b: np.ndarray
     window: Window
+    beats: np.ndarray | None = None  # song A's beats inside the window, seconds on the mix timeline
 
     @property
     def mix(self) -> np.ndarray:
@@ -194,7 +197,10 @@ def render_transition(tracks: list[TrackAnalysis], transitions: list[Transition]
         if m > 0:
             full[off:off + m] = d[:m]
         decks.append(full)
-    return TransitionAudio(start, decks[0], decks[1], w)
+    pl = lay.placements[idx]
+    beats = np.array([pl.src_to_out(b) for b in tracks[idx].beats])
+    beats = beats[(beats >= w.t0 - 1e-3) & (beats < w.t1 - 1e-3)]
+    return TransitionAudio(start, decks[0], decks[1], w, beats)
 
 
 def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_wav: str | os.PathLike,
@@ -207,6 +213,7 @@ def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_w
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(suffix=".f32", dir=out_wav.parent)
     os.close(fd)
+    buf = None
     try:
         buf = np.memmap(tmp, dtype=np.float32, mode="w+", shape=(total, CHANNELS))
         last = 0
@@ -226,8 +233,12 @@ def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_w
                 x = np.asarray(buf[pos:min(pos + block, last)])
                 ahead = np.asarray(buf[pos + block: min(pos + block + 1024, last)])
                 f.write(limiter.process(x, ahead))
-        del buf
     finally:
+        # Windows can't delete a file that is still memory-mapped, and slices taken from the
+        # memmap keep the mapping alive, so close it explicitly before removing the file.
+        if buf is not None and getattr(buf, "_mmap", None) is not None:
+            buf._mmap.close()
+        buf = None
         try:
             os.remove(tmp)
         except OSError:

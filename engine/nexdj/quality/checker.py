@@ -15,7 +15,8 @@ from ..mixing.plan import Transition
 from ..render.renderer import TransitionAudio
 
 SR = SAMPLE_RATE
-ENV_HOP = 128  # ~2.9 ms resolution for beat alignment
+ENV_HOP = 128  # ~2.9 ms resolution
+MEL_SR, MEL_HOP = 22050, 64  # onset envelope for beat alignment (~2.9 ms)
 
 
 def _mono(x: np.ndarray) -> np.ndarray:
@@ -31,6 +32,67 @@ def _onset_env(x: np.ndarray) -> np.ndarray:
     e = np.log(e + 1e-4)
     flux = np.maximum(np.diff(e, prepend=e[0]), 0)
     return flux - flux.mean()
+
+
+def _beat_alignment(ta: TransitionAudio) -> tuple[float | None, float, int]:
+    """How far apart the two songs' beats are, in ms (A later = positive).
+
+    Each deck is measured on its own against song A's beat positions, using only the bars where
+    that deck is clearly audible (a fading deck's onsets are noise), weighted by its level.
+    Comparing the two decks directly fails on dense or syncopated music (rumba guitars, afro
+    percussion): two different rhythm patterns can line up best at the wrong place.
+    Returns (offset, uncertainty in ms, bars used).
+    """
+    if ta.beats is None or len(ta.beats) < 8:
+        return None, 0.0, 0
+    dt = MEL_HOP / MEL_SR
+    g = np.round((ta.beats - ta.start / SR) / dt).astype(int)
+    ml = int(0.08 / dt)
+    lags, sharp, used = [], [], 0
+    for deck in (ta.deck_a, ta.deck_b):
+        env = _onset_env_mel(deck)
+        mono = _mono(deck)
+        bars = [g[s:s + 4] for s in range(0, len(g) - 3, 4)]
+        lev = []
+        for bar in bars:
+            i0 = int(bar[0] * dt * SR)
+            i1 = int(min(bar[-1] * dt * SR + (bar[-1] - bar[-2]) * dt * SR, len(mono)))
+            lev.append(10 * np.log10(np.mean(mono[i0:i1] ** 2) + 1e-12))
+        lev = np.array(lev)
+        weight = np.clip((lev - (lev.max() - 9)) / 9, 0, 1)
+        total = np.zeros(2 * ml + 1)
+        for bar, w in zip(bars, weight):
+            if w > 0:
+                total += w * _grid_scores(env, bar, ml)
+        used += int((weight > 0).sum())
+        if not total.any():
+            return None, 0.0, used
+        k = int(np.argmax(total))
+        lags.append(k - ml)
+        # uncertainty: width of the region within 90% of the peak (above the median floor)
+        floor = np.median(total)
+        near = np.where(total - floor >= 0.9 * (total[k] - floor))[0]
+        sharp.append((near.max() - near.min()) * dt * 1000 / 2)
+    return (lags[0] - lags[1]) * dt * 1000, float(max(sharp)), used
+
+
+def _onset_env_mel(x: np.ndarray) -> np.ndarray:
+    """Log-mel spectral flux with a short (23 ms) window.
+
+    A long window makes the detected onset lag the real hit by an amount that depends on what
+    else is playing (a bare kick reads ~12 ms later than one over a bass line), which would
+    show up as a fake offset between two different songs.
+    """
+    import librosa
+    y = librosa.resample(_mono(x), orig_sr=SR, target_sr=MEL_SR, res_type="soxr_hq")
+    mel = librosa.feature.melspectrogram(y=y, sr=MEL_SR, n_fft=512, hop_length=MEL_HOP, n_mels=40, fmin=30)
+    e = librosa.onset.onset_strength(S=librosa.power_to_db(mel), sr=MEL_SR, hop_length=MEL_HOP, lag=1, max_size=1)
+    return (e - e.mean()) / (e.std() + 1e-9)
+
+
+def _grid_scores(env: np.ndarray, frames: np.ndarray, max_lag: int) -> np.ndarray:
+    """Onset energy on the given beat positions for every shift in -max_lag..max_lag frames."""
+    return np.array([env[np.clip(frames + k, 0, len(env) - 1)].sum() for k in range(-max_lag, max_lag + 1)])
 
 
 def _band_rms(x: np.ndarray, lo: float | None, hi: float | None, hop: int) -> np.ndarray:
@@ -61,22 +123,23 @@ def evaluate(ta: TransitionAudio, tr: Transition, a: TrackAnalysis, b: TrackAnal
 
     # ---- beat alignment (only when both songs play together) -------------
     if tr.type != "echo_out" and w1 - w0 > SR * 4:
-        ea = _onset_env(ta.deck_a[w0:w1])
-        eb = _onset_env(ta.deck_b[w0:w1])
-        max_lag = int(0.08 * SR / ENV_HOP)
-        corr = signal.correlate(ea, eb, mode="full")
-        mid = len(eb) - 1
-        win = corr[mid - max_lag: mid + max_lag + 1]
-        lag = (int(np.argmax(win)) - max_lag) * ENV_HOP / SR * 1000
-        peak_ratio = float(win.max() / (np.abs(corr).mean() + 1e-9))
-        metrics["beat_offset_ms"] = round(lag, 1)
-        metrics["beat_confidence"] = round(peak_ratio, 2)
-        off = abs(lag)
-        parts["beat"] = 1.0 if off <= 12 else max(0.0, 1 - (off - 12) / 35)
-        if peak_ratio < 2.0:
-            parts["beat"] = max(parts["beat"], 0.75)  # sparse percussion: can't judge well, don't punish hard
-        if off > 20 and peak_ratio >= 2.0:
-            issues.append(f"Beats drift apart by about {off:.0f} ms")
+        off, spread, n_seg = _beat_alignment(ta)
+        if off is None:
+            parts["beat"] = 0.8  # not enough clear percussion to judge: neutral
+            metrics["beat_offset_ms"] = None
+            metrics["beat_confidence"] = 0.0
+        else:
+            confidence = float(np.clip(30 / (spread + 5), 0, 6))
+            metrics["beat_offset_ms"] = round(off, 1)
+            metrics["beat_uncertainty_ms"] = round(spread, 1)
+            metrics["beat_confidence"] = round(confidence, 2)
+            gap = abs(off)
+            parts["beat"] = 1.0 if gap <= 12 else max(0.0, 1 - (gap - 12) / 35)
+            if confidence < 2.0:
+                # no sharp peak: rhythm too dense/syncopated to measure precisely
+                parts["beat"] = max(parts["beat"], 0.8)
+            elif gap > 20:
+                issues.append(f"Beats are about {gap:.0f} ms apart")
     else:
         parts["beat"] = 0.85  # not beatmatched: neutral, never "perfect"
 
@@ -128,9 +191,11 @@ def evaluate(ta: TransitionAudio, tr: Transition, a: TrackAnalysis, b: TrackAnal
     pre = lev[: max(int(w0 / lh), 1)]
     post = lev[int(w1 / lh):] if int(w1 / lh) < len(lev) else lev[-2:]
     inside = lev[int(w0 / lh): max(int(w1 / lh), int(w0 / lh) + 1)]
-    ref = float(np.median(np.concatenate([pre, post])))
-    dip = ref - float(np.percentile(inside, 10)) if inside.size else 0.0
-    jump = float(np.percentile(inside, 95)) - ref if inside.size else 0.0
+    around = np.concatenate([pre, post])
+    # Compare with the surrounding music's own range, not its median: the seconds around a
+    # transition are often a quiet outro/intro, and the songs' normal dynamics are not a fault.
+    dip = float(np.percentile(around, 25)) - float(np.percentile(inside, 10)) if inside.size else 0.0
+    jump = float(np.percentile(inside, 95)) - float(np.percentile(around, 90)) if inside.size else 0.0
     step = abs(float(np.median(post)) - float(np.median(pre)))
     metrics.update(loudness_dip_db=round(dip, 1), loudness_jump_db=round(jump, 1), loudness_step_db=round(step, 1))
     lp = 1.0
