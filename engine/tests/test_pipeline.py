@@ -171,3 +171,64 @@ def test_song_effects(tmp_path):
     from nexdj.mixing.mixer import MixPlan
     again = MixPlan.from_dict(plan.to_dict())
     assert [x.to_dict() for x in again.song_effects] == [x.to_dict() for x in plan.song_effects]
+
+
+def test_edit_transition_and_partial_render(tmp_path):
+    """M7: a hand-edited transition is used as asked, and re-rendering only the changed part
+    gives the same audio as rendering the whole edited mix."""
+    import soundfile as sf
+    import pytest
+    from nexdj.mixing.mixer import MixPlan, edit_transition, render_key
+    from nexdj.render.renderer import SourceCache, render_mix, update_mix
+
+    paths = []
+    for k, (bpm, ch) in enumerate([(120.0, A_MINOR), (122.0, E_MINOR), (121.0, A_MINOR), (119.0, E_MINOR)]):
+        p = tmp_path / f"s{k}.wav"
+        make_song(p, bpm, ch, seconds=150.0, seed=k)
+        paths.append(p)
+    tracks = [analyze_file(p) for p in paths]
+    o, plan = create_mix(tracks, MixSettings(style="house", song_effects="lots", keep_order=True))
+    cache = SourceCache(4)
+    render_mix(o, plan.transitions, tmp_path / "a.wav", cache=cache, song_effects=plan.song_effects)
+    old = MixPlan.from_dict(plan.to_dict())
+
+    tr = plan.transitions[1]
+    new = edit_transition(o, MixPlan.from_dict(plan.to_dict()), 1,
+                          {"type": "filter", "bars": 8, "a_out_bar": tr.a_out_bar - 8}, cache)
+    t = new.transitions[1]
+    assert (t.type, t.bars, t.a_out_bar, t.b_in_bar) == ("filter", 8, tr.a_out_bar - 8, tr.b_in_bar)
+    assert t.edited and t.locked and t.score is not None and "set by you" in t.reason
+    assert render_key(new) != render_key(old)
+    # songs far from the edit keep their effects
+    assert [e for e in new.song_effects if e.track == 0] == [e for e in old.song_effects if e.track == 0]
+
+    # bad requests are refused in plain words
+    with pytest.raises(ValueError, match="Song A can start leaving"):
+        edit_transition(o, MixPlan.from_dict(new.to_dict()), 1, {"a_out_bar": 1})
+    with pytest.raises(ValueError, match="Can't edit"):
+        edit_transition(o, MixPlan.from_dict(new.to_dict()), 1, {"ratio": 2})
+    # an edit that would run into a locked neighbour is refused instead of silently replacing it
+    from nexdj.mixing.plan import body_start_bar, build_transition, edit_limits
+    locked = MixPlan.from_dict(new.to_dict())
+    locked.transitions[2].locked = True
+    t1 = locked.transitions[1]
+    b_late = edit_limits(o[1], o[2], locked.transitions[0], t1.type, t1.bars)["b_max"]
+    late = build_transition(o[1], o[2], locked.transitions[0], t1.type, t1.bars, t1.a_out_bar, b_late)
+    assert locked.transitions[2].a_out_bar < body_start_bar(late) + 8   # B that late collides with transition 3
+    with pytest.raises(ValueError, match="locked"):
+        edit_transition(o, locked, 1, {"b_in_bar": b_late})
+
+    info = update_mix(o, old.transitions, old.song_effects, new.transitions, new.song_effects,
+                      tmp_path / "a.wav", cache=cache)
+    assert info and info["changed"] and info["rendered_seconds"] < 0.6 * len(o) * 150
+    render_mix(o, new.transitions, tmp_path / "b.wav", cache=cache, song_effects=new.song_effects)
+    a, _ = sf.read(tmp_path / "a.wav", dtype="float32")
+    b, _ = sf.read(tmp_path / "b.wav", dtype="float32")
+    assert len(a) == len(b)
+    cut = int(info["to"] * 44100)
+    assert np.abs(a[:cut] - b[:cut]).max() < 1e-5            # identical up to the splice
+    snr = 10 * np.log10((b ** 2).sum() / ((a - b) ** 2).sum())
+    assert snr > 45, snr                                       # the rest only differs by sample rounding
+    # nothing changed -> nothing rendered
+    assert update_mix(o, new.transitions, new.song_effects, new.transitions, new.song_effects,
+                      tmp_path / "a.wav") == {"changed": False}

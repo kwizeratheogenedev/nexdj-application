@@ -272,3 +272,128 @@ def render_mix(tracks: list[TrackAnalysis], transitions: list[Transition], out_w
     if progress:
         progress(1.0, "Rendered")
     return lay
+
+
+# ---------------------------------------------------------------- partial re-render (M7)
+LIMIT_CHUNK = SR * 10          # render_mix limits in 10 s pieces; a splice on this grid matches it
+SPLICE_XF = int(0.05 * SR)     # 50 ms crossfade where the new part rejoins the old file
+MAX_PARTIAL_S = 20 * 60        # a bigger change is simply rendered in full
+
+
+def _tkey(t: Transition) -> tuple:
+    return (t.type, t.bars, t.a_out_bar, t.b_in_bar, t.b_bars, round(t.nudge_ms, 1))
+
+
+def _fx_by_track(fx) -> dict[int, list]:
+    d: dict[int, list] = {}
+    for e in fx or []:
+        d.setdefault(e.track, []).append((e.type, e.bar, e.bars))
+    return {k: sorted(v) for k, v in d.items()}
+
+
+def update_mix(tracks: list[TrackAnalysis], old_trs: list[Transition], old_fx, new_trs: list[Transition], new_fx,
+               wav: str | os.PathLike, progress=None, cache: SourceCache | None = None) -> dict | None:
+    """Re-render only the part of an existing mix WAV that changed between two plans (same song order).
+
+    Everything before the first change is kept as it is. The changed part is rendered (with
+    10 s of limiter warm-up on render_mix's own block grid, so it joins seamlessly), and the rest
+    is the old audio moved by the change in length, joined with a 50 ms crossfade while only one
+    song is playing. Returns None when a full render is needed instead.
+    """
+    wav = Path(wav)
+    if len(old_trs) != len(new_trs) or len(new_trs) != len(tracks) - 1 or not wav.exists():
+        return None
+    J = [j for j in range(len(new_trs)) if _tkey(old_trs[j]) != _tkey(new_trs[j])]
+    fo, fn = _fx_by_track(old_fx), _fx_by_track(new_fx)
+    F = {k for k in set(fo) | set(fn) if fo.get(k) != fn.get(k)}
+    D = set(F)
+    for j in J:
+        D |= {j, j + 1}
+    if not D:
+        return {"changed": False}
+    lo, hi = min(D), max(D)
+    old_lay, new_lay = layout(tracks, old_trs), layout(tracks, new_trs)
+
+    # first moment that differs (everything earlier is the same on both timelines)
+    times = []
+    for j in J:
+        times += [old_lay.windows[j].t0, new_lay.windows[j].t0]
+    for k in F:
+        for lay_, fx in ((old_lay, old_fx), (new_lay, new_fx)):
+            for e in fx or []:
+                if e.track == k:
+                    times.append(lay_.placements[k].src_to_out(tracks[k].bar_time(e.bar - e.bars)))
+    S = (max(_s(min(times) - 0.5), 0) // LIMIT_CHUNK) * LIMIT_CHUNK
+    W0 = max(S - LIMIT_CHUNK, 0)
+
+    suffix = hi < len(new_trs)
+    d = 0
+    if suffix:
+        # rejoin the old file 1 s before transition `hi` (unchanged), where song `hi` plays alone, unstretched
+        P = _s(new_lay.windows[hi].t0 - 1.0)
+        chunks = []
+        for lay_ in (old_lay, new_lay):
+            c = lay_.placements[hi].chunks[-1]
+            if abs(c.ratio - 1) > 1e-4 or c.out0 > lay_.windows[hi].t0 - 2.5:
+                return None
+            chunks.append(c)
+        # how far the same source sample moved on the mix timeline (exactly as build_deck places it)
+        d = (_s(chunks[1].out0) - _s(chunks[1].src0)) - (_s(chunks[0].out0) - _s(chunks[0].src0))
+        R_end = P + SPLICE_XF + SR
+        if P - d < 0 or P <= S:
+            return None
+    else:
+        R_end = None
+    if (R_end or _s(new_lay.duration) + 10 * SR) - W0 > MAX_PARTIAL_S * SR:
+        return None
+
+    # render every song that sounds inside [W0, R_end)
+    cache = cache or SourceCache(size=3)
+    pieces, last = [], 0
+    todo = [i for i in range(len(tracks))
+            if _s(new_lay.placements[i].out_end) + 12 * SR > W0 and (R_end is None or _s(new_lay.placements[i].out_start) < R_end)]
+    for n, i in enumerate(todo):
+        if progress:
+            progress(0.05 + 0.7 * n / len(todo), f"Re-rendering song {i + 1}")
+        start, deck = build_deck(tracks, new_trs, new_lay, i, None, cache, new_fx)
+        pieces.append((start, deck))
+        last = max(last, start + len(deck))
+    if R_end is None:
+        R_end = P = last
+    buf = np.zeros((R_end - W0, CHANNELS), np.float32)
+    for start, deck in pieces:
+        a, b = max(start, W0), min(start + len(deck), R_end)
+        if b > a:
+            buf[a - W0:b - W0] += deck[a - start:b - start]
+    pieces = None
+
+    if progress:
+        progress(0.8, "Mastering the changed part")
+    limiter = dsp.Limiter()
+    out = np.empty_like(buf)
+    for pos in range(0, len(buf), LIMIT_CHUNK):
+        x = buf[pos:pos + LIMIT_CHUNK]
+        out[pos:pos + len(x)] = limiter.process(x, buf[pos + LIMIT_CHUNK: pos + LIMIT_CHUNK + 1024])
+
+    tmp = wav.with_name(wav.stem + ".partial.wav")
+    block = SR * 30
+    with sf.SoundFile(str(wav)) as fin, sf.SoundFile(str(tmp), "w", SR, CHANNELS, subtype="PCM_24") as fout:
+        for pos in range(0, S, block):                      # unchanged start
+            fout.write(fin.read(min(block, S - pos), dtype="float32"))
+        fout.write(out[S - W0:P - W0])                      # the changed part
+        if suffix:
+            fin.seek(P - d)
+            old = fin.read(SPLICE_XF, dtype="float32")
+            new = out[P - W0:P - W0 + len(old)]
+            ramp = np.linspace(0, 1, len(old), dtype=np.float32)[:, None]
+            fout.write(new * (1 - ramp) + old * ramp)
+            while True:                                     # the rest, moved by d samples
+                x = fin.read(block, dtype="float32")
+                if not len(x):
+                    break
+                fout.write(x)
+    os.replace(tmp, wav)
+    if progress:
+        progress(1.0, "Rendered")
+    return {"changed": True, "from": round(S / SR, 2), "to": round(P / SR, 2),
+            "rendered_seconds": round((R_end - W0) / SR, 1)}

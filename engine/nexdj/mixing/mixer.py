@@ -1,15 +1,17 @@
 """The AI mixing pipeline: order -> plan transitions -> listen -> fix."""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 
 from ..analysis.analyzer import TrackAnalysis
 from ..quality.checker import evaluate, grade
 from ..render.renderer import SourceCache, render_transition
 from .ordering import order_tracks
-from .moments import SongEffect, plan_song_effects
-from .plan import Transition, body_start_bar, candidates, desired_end_bars, layout
-from .styles import MixSettings
+from .moments import SongEffect, _allowed_bars, plan_song_effects
+from .plan import Transition, body_start_bar, build_transition, candidates, desired_end_bars, edit_limits, layout
+from .styles import SONG_FX_GAPS, MixSettings
 
 FIX_THRESHOLD = 78.0     # below this the fixer tries alternatives
 MAX_TRIES = 4            # candidates listened to per transition when fixing
@@ -35,10 +37,58 @@ class MixPlan:
                    transitions=[Transition.from_dict(t) for t in d["transitions"]],
                    song_effects=[SongEffect.from_dict(e) for e in d.get("song_effects", [])])
 
-    def refresh_song_effects(self, tracks: list[TrackAnalysis]) -> None:
-        """Re-place the in-song effects (after the transitions changed)."""
+    def refresh_song_effects(self, tracks: list[TrackAnalysis], only: set[int] | None = None) -> None:
+        """Re-place the in-song effects (after the transitions changed).
+
+        With `only`, just those songs get new effects; the others keep theirs (if they still fit),
+        so an edit changes the audio only near the edit and a re-render can stay local.
+        """
         settings = MixSettings.from_dict(self.settings)
-        self.song_effects = plan_song_effects(tracks, self.transitions, layout(tracks, self.transitions), settings)
+        lay = layout(tracks, self.transitions)
+        new = plan_song_effects(tracks, self.transitions, lay, settings)
+        if only is None:
+            self.song_effects = new
+            return
+        # keep every effect that still fits where it is (the DJ may have liked it) ...
+        keep = []
+        for e in self.song_effects:
+            if not 0 <= e.track < len(tracks):
+                continue
+            lo, hi = _allowed_bars(tracks, self.transitions, e.track)
+            if lo <= e.bar <= hi:
+                keep.append(e)
+        # ... and only fill the gaps the change opened, in the songs next to it
+        gmin = (SONG_FX_GAPS.get(settings.song_effects) or (0.0, 0.0))[0]
+        at = lambda e: lay.placements[e.track].src_to_out(tracks[e.track].bar_time(e.bar))
+        taken = [at(e) for e in keep]
+        for e in new:
+            if e.track in only and all(abs(at(e) - t) >= 0.75 * gmin for t in taken):
+                keep.append(e)
+                taken.append(at(e))
+        self.song_effects = sorted(keep, key=lambda e: (e.track, e.bar))
+
+
+def transition_key(t: Transition) -> tuple:
+    """Everything about a transition that changes the audio."""
+    return (t.type, t.bars, t.a_out_bar, t.b_in_bar, t.b_bars, round(t.nudge_ms, 1))
+
+
+def effect_key(e: SongEffect) -> tuple:
+    return (e.track, e.type, e.bar, e.bars)
+
+
+def render_key(plan: MixPlan) -> str:
+    """Fingerprint of the audio a plan produces (same key = same rendered mix)."""
+    data = [plan.order, [transition_key(t) for t in plan.transitions], [effect_key(e) for e in plan.song_effects]]
+    return hashlib.sha1(json.dumps(data).encode()).hexdigest()[:16]
+
+
+def _changed_songs(before: list[Transition], after: list[Transition]) -> set[int]:
+    out: set[int] = set()
+    for j, (x, y) in enumerate(zip(before, after)):
+        if transition_key(x) != transition_key(y):
+            out |= {j, j + 1}
+    return out
 
 
 def _distinct(cands: list[Transition], limit: int) -> list[Transition]:
@@ -167,12 +217,65 @@ def regenerate(tracks: list[TrackAnalysis], plan: MixPlan, idx: int, cache: Sour
     pool = _distinct([c for c in cands if c.signature() not in exclude], 50)
     pool = pool[skip % max(len(pool), 1):] + pool[: skip % max(len(pool), 1)]
     log = plan.log
+    before = list(trs)
     new = _choose(tracks, trs, idx, pool, cache, log)
     new.variant = cur.variant + 1
     trs[idx] = new
     _repair_after(tracks, trs, idx, settings, cache, log)
     plan.quality = overall(plan)
-    plan.refresh_song_effects(tracks)
+    plan.refresh_song_effects(tracks, only=_changed_songs(before, trs))
+    return plan
+
+
+EDITABLE = ("type", "bars", "a_out_bar", "b_in_bar", "nudge_ms")
+
+
+def edit_transition(tracks: list[TrackAnalysis], plan: MixPlan, idx: int, edit: dict,
+                    cache: SourceCache | None = None) -> MixPlan:
+    """Apply the DJ's own settings to transition idx (type, length, cue points, beat nudge).
+
+    The result is kept even if the quality check doesn't love it (it's the DJ's call); it is
+    scored so the issues are shown, and it is locked so "Re-create mix" keeps it.
+    nudge_ms=None asks for automatic beat alignment.
+    """
+    cache = cache or SourceCache(size=3)
+    unknown = set(edit) - set(EDITABLE)
+    if unknown:
+        raise ValueError(f"Can't edit {', '.join(sorted(unknown))}")
+    settings = MixSettings.from_dict(plan.settings)
+    trs = plan.transitions
+    if not 0 <= idx < len(trs):
+        raise ValueError("No such transition")
+    cur = trs[idx]
+    ttype = edit.get("type") or cur.type
+    bars = edit.get("bars")
+    if bars is None:
+        bars = cur.bars if cur.bars else settings.bars
+    a_out = int(edit.get("a_out_bar", cur.a_out_bar))
+    b_in = int(edit.get("b_in_bar", cur.b_in_bar))
+    auto_nudge = "nudge_ms" in edit and edit["nudge_ms"] is None
+    nudge = 0.0 if auto_nudge else float(edit.get("nudge_ms", cur.nudge_ms))
+    prev = trs[idx - 1] if idx else None
+    new = build_transition(tracks[idx], tracks[idx + 1], prev, ttype, int(bars), a_out, b_in, nudge)
+
+    nxt = trs[idx + 1] if idx + 1 < len(trs) else None
+    if nxt is not None and nxt.locked and nxt.a_out_bar < body_start_bar(new) + 8:
+        raise ValueError(f"That would run into transition {idx + 2}, which is locked. Unlock it or bring song B in earlier.")
+
+    before = list(trs)
+    log = plan.log
+    trial = trs[:idx] + [new]
+    res = _listen(tracks, trial, idx, cache)
+    new.score, new.issues, new.metrics = res["score"], res["issues"], res["metrics"]
+    if auto_nudge:
+        _fine_align(tracks, trial, idx, new, cache, log)
+    new.variant = cur.variant + 1
+    trs[idx] = new
+    log.append(f"Transition {idx + 1}: you set it to {new.label}" + (f", {new.bars} bars" if new.bars else "")
+               + f", A out at bar {new.a_out_bar}, B in at bar {new.b_in_bar} (scored {new.score:.0f})")
+    _repair_after(tracks, trs, idx, settings, cache, log)
+    plan.quality = overall(plan)
+    plan.refresh_song_effects(tracks, only=_changed_songs(before, trs))
     return plan
 
 
@@ -186,6 +289,8 @@ def _repair_after(tracks, trs, idx, settings, cache, log) -> None:
         res = _listen(tracks, trs, idx + 1, cache)
         nxt.score, nxt.issues, nxt.metrics = res["score"], res["issues"], res["metrics"]
         return
+    if nxt.locked:
+        raise ValueError(f"That would run into transition {idx + 2}, which is locked. Unlock it first.")
     desired = desired_end_bars(tracks, settings)
     cands = candidates(tracks[idx + 1], tracks[idx + 2], settings, trs[idx], desired[idx + 1])
     trs[idx + 1] = _choose(tracks, trs, idx + 1, cands, cache, log)
@@ -203,8 +308,18 @@ def describe(tracks: list[TrackAnalysis], plan: MixPlan) -> dict:
     trs = []
     for i, (t, w) in enumerate(zip(plan.transitions, lay.windows)):
         d = t.to_dict()
+        a, b = tracks[i], tracks[i + 1]
+        prev = plan.transitions[i - 1] if i else None
         d.update(index=i, start=round(w.t0, 3), end=round(w.t1, 3), grade=grade(t.score),
-                 from_title=tracks[i].title, to_title=tracks[i + 1].title)
+                 from_title=a.title, to_title=b.title)
+        d["edit"] = {
+            "a_bar_sec": round(4 * 60 / a.bpm, 4), "b_bar_sec": round(4 * 60 / b.bpm, 4),
+            "a_out_time": round(a.bar_time(t.a_out_bar), 2), "b_in_time": round(b.bar_time(t.b_in_bar), 2),
+            "a_n_bars": a.n_bars, "b_n_bars": b.n_bars,
+            "a_phrases": a.phrase_starts(), "b_phrases": b.phrase_starts(),
+            "limits": {k: edit_limits(a, b, prev, k, t.bars or MixSettings.from_dict(plan.settings).bars)
+                       for k in ("eq_blend", "filter", "crossfade", "echo_out")},
+        }
         trs.append(d)
     fx = []
     for e in plan.song_effects:

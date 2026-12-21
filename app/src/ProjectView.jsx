@@ -13,6 +13,7 @@ const VOCAL_LABELS = { auto: "Automatic", avoid: "Avoid vocal clashes", instrume
 const EFFECT_LABELS = { minimal: "Minimal", professional: "Professional", creative: "Creative", heavy: "Heavy" };
 const SONG_FX_LABELS = { off: "Off", few: "A few (every 3–5 min)", "1-3": "Every 1–3 minutes", lots: "Lots (every 45–90 s)" };
 const LENGTH_LABELS = { auto: "Style default", short: "Short (8 bars)", medium: "Medium (16 bars)", long: "Long (32 bars)" };
+const LENGTH_BARS = { short: 8, medium: 16, long: 32 };
 const GRADE_CLASS = { Excellent: "g-ex", Good: "g-good", "Needs improvement": "g-warn", Poor: "g-bad" };
 
 export default function ProjectView({ id, options, onBack }) {
@@ -29,6 +30,10 @@ export default function ProjectView({ id, options, onBack }) {
   const audioRef = useRef(null);
   const previewRef = useRef(null);
   const [previewing, setPreviewing] = useState(null);
+  const [editing, setEditing] = useState(null);     // index of the transition open in the editor
+  const [presets, setPresets] = useState([]);
+  const [presetName, setPresetName] = useState("");
+  const [lastRender, setLastRender] = useState(null);
 
   const load = useCallback(async () => {
     try {
@@ -51,6 +56,7 @@ export default function ProjectView({ id, options, onBack }) {
   }, [analyzing, project?.job, load]);
 
   useEffect(() => { localStorage.setItem("nexdj.advanced", advanced ? "1" : "0"); }, [advanced]);
+  useEffect(() => { api.presets().then(setPresets).catch(() => {}); }, []);
 
   const run = async (kind, start) => {
     setError(null);
@@ -99,7 +105,38 @@ export default function ProjectView({ id, options, onBack }) {
 
   const createMix = (order) => run("mix", () => api.mix(id, settings, order)).then(() => setSelected(null));
   const regenerate = (idx, overrides) => run("regenerate", () => api.regenerate(id, idx, overrides));
-  const render = () => run("render", () => api.render(id));
+  const render = () => run("render", () => api.render(id)).then((r) => { if (r) setLastRender(r); });
+  const applyEdit = (idx, edit) => run("edit", () => api.editTransition(id, idx, edit)).then((r) => { if (r) setEditing(null); });
+  const stepHistory = async (dir) => {
+    if (busy || project?.job) return;
+    setError(null);
+    try { setProject(await (dir === "undo" ? api.undo(id) : api.redo(id))); } catch (e) { setError(e.message); }
+  };
+  // Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z), except while typing in a field
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const el = e.target;
+      if (el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) { e.preventDefault(); stepHistory("undo"); }
+      else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); stepHistory("redo"); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+  const usePreset = (name) => {
+    const p = presets.find((x) => x.name === name);
+    if (p) { setSettings((s) => ({ ...s, ...p.settings })); setPresetName(name); }
+  };
+  const savePreset = async () => {
+    const name = presetName.trim();
+    if (!name) { setError("Type a name for the preset first."); return; }
+    try { setPresets(await api.savePreset(name, settings)); } catch (e) { setError(e.message); }
+  };
+  const deletePreset = async () => {
+    try { setPresets(await api.deletePreset(presetName)); setPresetName(""); } catch (e) { setError(e.message); }
+  };
   const doExport = async () => {
     let opts = exportOpts;
     if (isDesktop) {
@@ -136,6 +173,8 @@ export default function ProjectView({ id, options, onBack }) {
   const byFp = Object.fromEntries(project.tracks.map((t) => [t.fingerprint, t]));
   const working = !!busy || !!project.job;
   const renderVersion = project.render?.rendered ?? 0;
+  const stale = !!project.render?.stale;
+  const hist = project.history || {};
   const set = (k) => (e) => setSettings((s) => ({ ...s, [k]: e.target.value }));
 
   return (
@@ -146,6 +185,12 @@ export default function ProjectView({ id, options, onBack }) {
           contentEditable suppressContentEditableWarning
           onBlur={async (e) => { const n = e.target.textContent.trim(); if (n && n !== project.name) setProject(await api.renameProject(id, n)); }}
         >{project.name}</h1>
+        {tl && (
+          <span className="history">
+            <button disabled={!hist.undo || working} title={hist.undo ? `Undo: ${hist.undo} (Ctrl+Z)` : "Nothing to undo"} onClick={() => stepHistory("undo")}>↶ Undo</button>
+            <button disabled={!hist.redo || working} title={hist.redo ? `Redo: ${hist.redo} (Ctrl+Y)` : "Nothing to redo"} onClick={() => stepHistory("redo")}>↷ Redo</button>
+          </span>
+        )}
         {tl?.quality != null && <span className={`quality ${tl.quality >= 85 ? "g-ex" : tl.quality >= 70 ? "g-good" : "g-warn"}`}>Mix quality {Math.round(tl.quality)}/100</span>}
         <label className="mode-toggle">
           <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} /> Advanced
@@ -213,6 +258,15 @@ export default function ProjectView({ id, options, onBack }) {
         {/* ------------------------------------------------ settings */}
         <section className="panel settings">
           <h2>2 · Mix style</h2>
+          <div className="presets">
+            <select value={presets.some((p) => p.name === presetName) ? presetName : ""} onChange={(e) => usePreset(e.target.value)}>
+              <option value="">My presets…</option>
+              {presets.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
+            </select>
+            <input placeholder="Preset name" value={presetName} maxLength={60} onChange={(e) => setPresetName(e.target.value)} />
+            <button onClick={savePreset} title="Save the settings below under this name">Save</button>
+            {presets.some((p) => p.name === presetName) && <button onClick={deletePreset} title="Delete this preset">Delete</button>}
+          </div>
           <div className="chips">
             {options.styles.map((s) => (
               <button key={s.id} className={`chip ${settings.style === s.id ? "on" : ""}`} onClick={() => setSettings((x) => ({ ...x, style: s.id }))}>{s.label}</button>
@@ -260,6 +314,16 @@ export default function ProjectView({ id, options, onBack }) {
               ) : (
                 <button className="primary" disabled={working} onClick={render}>▶ Render full mix to listen</button>
               )}
+              {stale && (
+                <div className="stale">
+                  Your changes aren't in the audio yet.
+                  <button className="primary" disabled={working} onClick={render}>Update audio</button>
+                  <span className="muted small">Only the changed part is rendered again.</span>
+                </div>
+              )}
+              {!stale && lastRender?.partial?.changed && (
+                <div className="muted small">Updated only {fmtTime(lastRender.partial.from)}–{fmtTime(lastRender.partial.to)} of the mix.</div>
+              )}
             </div>
           </div>
           <Timeline id={id} timeline={tl} tracks={byFp} playhead={project.render ? playhead : null}
@@ -271,6 +335,7 @@ export default function ProjectView({ id, options, onBack }) {
                 <div className="tc-top">
                   <b>Transition {t.index + 1}</b>
                   <span className={`grade ${GRADE_CLASS[t.grade] || ""}`}>{t.grade}{t.score != null && ` · ${Math.round(t.score)}`}</span>
+                  {t.edited && <span className="lock-badge edited">Edited</span>}
                   {t.locked && <span className="lock-badge">Locked</span>}
                 </div>
                 <div className="tc-songs">{t.from_title} → {t.to_title}</div>
@@ -288,6 +353,7 @@ export default function ProjectView({ id, options, onBack }) {
                 )}
                 <div className="tc-actions" onClick={(e) => e.stopPropagation()}>
                   <button onClick={() => preview(t)}>{previewing === t.index ? "■ Stop" : "▶ Preview"}</button>
+                  <button className={editing === t.index ? "on" : ""} disabled={working} onClick={() => setEditing(editing === t.index ? null : t.index)}>✎ Edit</button>
                   <button disabled={working || t.locked} onClick={() => regenerate(t.index)}>↻ Regenerate</button>
                   {advanced && (
                     <select disabled={working || t.locked} value="" onChange={(e) => {
@@ -303,6 +369,13 @@ export default function ProjectView({ id, options, onBack }) {
                   )}
                   <button className={t.locked ? "on" : ""} onClick={() => toggleLock(t.index, !t.locked)}>{t.locked ? "🔒 Locked" : "🔓 Lock"}</button>
                 </div>
+                {editing === t.index && t.edit && (
+                  <div onClick={(e) => e.stopPropagation()}>
+                    <TransitionEditor key={`${t.index}-${t.variant}`} t={t} types={options.transition_types}
+                      defaultBars={tl.settings?.transition_length && LENGTH_BARS[tl.settings.transition_length] || options.styles.find((s) => s.id === tl.settings?.style)?.bars || 16}
+                      disabled={working} onApply={(edit) => applyEdit(t.index, edit)} onCancel={() => setEditing(null)} />
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -346,7 +419,7 @@ export default function ProjectView({ id, options, onBack }) {
                 </select>
               )}
               <input placeholder={project.name} value={exportOpts.filename || ""} onChange={(e) => setExportOpts((o) => ({ ...o, filename: e.target.value }))} />
-              <button className="primary" disabled={working} onClick={doExport}>{isDesktop ? "Export to folder…" : "Export"}</button>
+              <button className="primary" disabled={working || stale} title={stale ? "Update the audio first" : ""} onClick={doExport}>{isDesktop ? "Export to folder…" : "Export"}</button>
               {exported?.download && <a className="download" href={api.fileUrl(exported.download)} download>⬇ Download {exported.file}</a>}
               {isDesktop && exported?.path && (
                 <span className="saved">Saved {exported.file} <button className="link" onClick={() => revealFile(exported.path)}>Show in folder</button></span>
@@ -387,6 +460,77 @@ function OrderEditor({ tl, byFp, disabled, onApply }) {
       <button className="primary" disabled={!changed || disabled}
         onClick={() => onApply(order.map((fp) => byFp[fp].id))}>Re-mix in this order</button>
       <span className="muted small"> Locked transitions are kept where the same two songs stay together.</span>
+    </div>
+  );
+}
+
+// Hand-edit one transition: type, length, where song A starts leaving, where song B comes in, beat nudge.
+function TransitionEditor({ t, types, defaultBars, disabled, onApply, onCancel }) {
+  const e = t.edit;
+  const [type, setType] = useState(t.type);
+  const [bars, setBars] = useState(t.bars || defaultBars);
+  const [aOut, setAOut] = useState(t.a_out_bar);
+  const [bIn, setBIn] = useState(t.b_in_bar);
+  const [autoNudge, setAutoNudge] = useState(false);
+  const [nudge, setNudge] = useState(t.nudge_ms || 0);
+  const echo = type === "echo_out";
+  const lim = e.limits[type] || {};
+  const aMax = e.a_n_bars - (echo ? 1 : bars);
+  const aTime = e.a_out_time + (aOut - t.a_out_bar) * e.a_bar_sec;
+  const bTime = e.b_in_time + (bIn - t.b_in_bar) * e.b_bar_sec;
+  const lengths = [...new Set([4, 8, 16, 32, bars])].sort((x, y) => x - y);
+
+  const cue = ({ label, value, set, phrases, time, min, max }) => {
+    const prevP = [...phrases].reverse().find((p) => p < value);
+    const nextP = phrases.find((p) => p > value);
+    const onPhrase = phrases.includes(value);
+    return (
+      <div className="cue">
+        <span className="cue-label">{label}</span>
+        <button disabled={prevP == null} title="Previous phrase start" onClick={() => set(prevP)}>⏮</button>
+        <button title="One bar earlier" onClick={() => set(value - 1)}>−1</button>
+        <input type="number" value={value} min={min} max={max} onChange={(ev) => set(Math.round(Number(ev.target.value) || 0))} />
+        <button title="One bar later" onClick={() => set(value + 1)}>+1</button>
+        <button disabled={nextP == null} title="Next phrase start" onClick={() => set(nextP)}>⏭</button>
+        <span className="muted small">bar · {fmtTime(time)} into the song · {onPhrase ? "phrase start ✓" : "not a phrase start"}</span>
+      </div>
+    );
+  };
+
+  return (
+    <div className="editor">
+      <div className="ed-row">
+        <label>Type
+          <select value={type} onChange={(ev) => setType(ev.target.value)}>
+            {Object.entries(types).map(([k, label]) => <option key={k} value={k} disabled={k !== "echo_out" && e.limits[k] && !e.limits[k].can_blend}>{label}</option>)}
+          </select>
+        </label>
+        {!echo && (
+          <label>Length
+            <select value={bars} onChange={(ev) => setBars(Number(ev.target.value))}>
+              {lengths.map((b) => <option key={b} value={b}>{b} bars</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+      {cue({ label: "Song A starts leaving at", value: aOut, set: setAOut, phrases: e.a_phrases, time: aTime, min: lim.a_min, max: aMax })}
+      {cue({ label: "Song B comes in at", value: bIn, set: setBIn, phrases: e.b_phrases, time: bTime, min: 0, max: lim.b_max })}
+      <div className="ed-row">
+        <label className="check"><input type="checkbox" checked={autoNudge} onChange={(ev) => setAutoNudge(ev.target.checked)} /> Line up the beats automatically</label>
+        {!autoNudge && (
+          <label>Beat nudge
+            <input type="number" step="1" min={-250} max={250} value={nudge} onChange={(ev) => setNudge(Number(ev.target.value) || 0)} /> ms
+            <span className="muted small"> (+ = song B earlier)</span>
+          </label>
+        )}
+      </div>
+      <p className="muted small">Song A can leave from bar {lim.a_min} to {aMax}; song B can come in up to bar {lim.b_max}. Your transition is checked, scored and locked.</p>
+      <div className="ed-row">
+        <button className="primary" disabled={disabled} onClick={() => onApply({
+          type, ...(echo ? {} : { bars }), a_out_bar: aOut, b_in_bar: bIn, nudge_ms: autoNudge ? null : nudge,
+        })}>Apply</button>
+        <button onClick={onCancel}>Cancel</button>
+      </div>
     </div>
   );
 }

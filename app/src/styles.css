@@ -143,3 +143,19 @@ code { background: #ffffff12; padding: 1px 5px; border-radius: 4px; word-break: 
 .fx-list li .tc-why { flex-basis: 100%; }
 .linkish { background: none; border: none; color: #ffc857; padding: 0; cursor: pointer; font: inherit; font-variant-numeric: tabular-nums; }
 .linkish:disabled { color: var(--muted); cursor: default; }
+
+/* ---- M7: undo/redo, presets, transition editor, stale audio */
+.history { display: inline-flex; gap: 6px; }
+.history button { padding: 4px 10px; }
+.presets { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.presets select, .presets input { flex: 1 1 120px; min-width: 0; }
+.stale { margin-top: 6px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; color: #f5c451; }
+.lock-badge.edited { background: rgba(120, 170, 255, 0.18); color: #9cc0ff; }
+.editor { margin-top: 10px; padding: 10px; border-radius: 8px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); display: grid; gap: 8px; }
+.editor label { display: inline-flex; gap: 6px; align-items: center; }
+.editor .check { cursor: pointer; }
+.ed-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+.cue { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.cue-label { min-width: 170px; }
+.cue input, .editor input[type=number] { width: 70px; }
+.cue button { padding: 2px 7px; }

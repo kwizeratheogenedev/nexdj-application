@@ -14,6 +14,7 @@ GLIDE_BARS = 4          # bars used to glide the incoming track back to its own 
 MIN_PLAY_BARS = 8       # a song plays at least this many bars on its own
 ECHO_TAIL_BARS = 2
 BEATMATCH_EPS = 0.003   # below this tempo difference we do not stretch at all
+MAX_EDIT_STRETCH = 0.10 # a hand-made blend may stretch further than a style allows, but not more than this
 
 
 @dataclass
@@ -34,6 +35,7 @@ class Transition:
     locked: bool = False
     variant: int = 0
     nudge_ms: float = 0.0   # fine alignment of the incoming song found by listening
+    edited: bool = False    # set by the DJ in the transition editor
 
     @property
     def a_end_bar(self) -> int:
@@ -285,3 +287,49 @@ def desired_end_bars(tracks: list[TrackAnalysis], settings: MixSettings) -> list
     for t in tracks:
         res.append(int(t.n_bars * scale))
     return res
+
+
+# ---------------------------------------------------------------- hand-made transitions (editor)
+def edit_limits(a: TrackAnalysis, b: TrackAnalysis, prev: Transition | None, ttype: str, bars: int) -> dict:
+    """The range of cue points that still give a valid transition of this type and length."""
+    m, stretch = tempo_match(a.bpm, b.bpm)
+    L = 0 if ttype == "echo_out" else bars
+    Lb = int(round(L / m)) if L else 0
+    a_min = body_start_bar(prev) + MIN_PLAY_BARS
+    a_max = a.n_bars - max(L, 1)
+    b_max = b.n_bars - Lb - (0 if ttype == "echo_out" else GLIDE_BARS) - MIN_PLAY_BARS
+    return {"a_min": a_min, "a_max": a_max, "b_min": 0, "b_max": b_max, "b_bars": Lb,
+            "stretch": round(stretch, 4), "can_blend": stretch <= MAX_EDIT_STRETCH}
+
+
+def build_transition(a: TrackAnalysis, b: TrackAnalysis, prev: Transition | None, ttype: str, bars: int,
+                     a_out_bar: int, b_in_bar: int, nudge_ms: float = 0.0) -> Transition:
+    """A transition exactly as the DJ asked for it. Raises ValueError (in plain words) if it can't work."""
+    if ttype not in TYPE_LABELS:
+        raise ValueError(f"Unknown transition type '{ttype}'")
+    if ttype != "echo_out" and not 1 <= bars <= 64:
+        raise ValueError("A blend must be 1 to 64 bars long")
+    lim = edit_limits(a, b, prev, ttype, bars)
+    if ttype != "echo_out" and not lim["can_blend"]:
+        raise ValueError(f"The tempos are {lim['stretch'] * 100:.0f}% apart, too far to blend; use Echo out + drop")
+    if not lim["a_min"] <= a_out_bar <= lim["a_max"]:
+        raise ValueError(f"Song A can start leaving between bar {lim['a_min']} and bar {lim['a_max']}")
+    if not 0 <= b_in_bar <= lim["b_max"]:
+        raise ValueError(f"Song B can come in between bar 0 and bar {lim['b_max']}")
+    if abs(nudge_ms) > 250:
+        raise ValueError("Beat nudge must be within ±250 ms")
+    m, stretch = tempo_match(a.bpm, b.bpm)
+    L = 0 if ttype == "echo_out" else int(bars)
+    Lb = lim["b_bars"]
+    ratio = 1.0
+    if L:
+        ratio = (b.bar_time(b_in_bar + Lb) - b.bar_time(b_in_bar)) / max(a.bar_time(a_out_bar + L) - a.bar_time(a_out_bar), 1e-6)
+    notes = ["set by you"]
+    if a_out_bar not in a.phrase_starts():
+        notes.append("song A leaves off a phrase start")
+    if b_in_bar not in b.phrase_starts():
+        notes.append("song B comes in off a phrase start")
+    return Transition(type=ttype, bars=L, a_out_bar=int(a_out_bar), b_in_bar=int(b_in_bar), b_bars=Lb,
+                      ratio=round(ratio, 5), stretch=round(stretch, 4),
+                      key_distance=camelot_distance(a.camelot, b.camelot), rule_score=0.0,
+                      reason="; ".join(notes), nudge_ms=round(float(nudge_ms), 1), edited=True, locked=True)

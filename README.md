@@ -82,7 +82,14 @@ Data (analysis cache, projects, renders) lives in `.data/` when running from sou
   nudged into place.
 - Review: timeline with waveforms, a grade and score per transition, preview a single
   transition, regenerate, change type or length, lock, reorder, remove songs.
-- Full render (24-bit WAV, peak limited) and export to WAV or MP3 (128–320k).
+- Transition editor: set the type, the length in bars, where song A starts leaving and where
+  song B comes in (bar by bar or phrase by phrase), and a beat nudge in ms (or automatic).
+  Your transition is checked, scored and locked; a later transition is re-planned only if the
+  edit runs into it (never if it is locked).
+- Undo / redo for every change to the mix (Ctrl+Z, Ctrl+Y), kept with the project.
+- Presets: save your own mix settings under a name and reuse them in any project.
+- Full render (24-bit WAV, peak limited) and export to WAV or MP3 (128–320k). After an edit,
+  "Update audio" re-renders only the part of the mix that changed and splices it into the file.
 
 See `docs/TECH_STACK.md` (licences), `docs/ARCHITECTURE.md`, `docs/ROADMAP.md` and `docs/M6_NOTES.md`
 (real-music test pass; re-run with `scripts\eval_genres.py`).

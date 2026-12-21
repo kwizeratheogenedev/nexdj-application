@@ -71,6 +71,17 @@ MixSettings (style, energy, length…) ─────┤
    replaced by the next-best candidate automatically. The user sees a score per
    transition and can regenerate, lock or edit any one of them.
 
+6. **Editing (M7)**: `edit_transition` builds exactly the transition the DJ asked for
+   (`plan.build_transition`, checked against `plan.edit_limits`), scores it, and locks it.
+   Effects inside the songs are kept where they still fit; only gaps the edit opened are filled.
+   Every plan change goes through the server's history (undo/redo, last 30 steps).
+7. **Partial re-render (M7)**: the render remembers the plan it was made from
+   (`renders/rendered_plan.json` + a render key). `renderer.update_mix` compares old and new
+   plans, renders only the songs around the change starting on the limiter's 10 s block grid
+   (with 10 s of warm-up, so the join is sample-identical), and rejoins the old file — moved by
+   the change in length — with a 50 ms crossfade 1 s before the next unchanged transition,
+   where one song plays alone at its own tempo. Anything else falls back to a full render.
+
 ## UI architecture
 React SPA talking to the local engine over HTTP (`/api/...`). Screens:
 Dashboard (projects) → Project (songs + analysis status, mix settings, timeline,

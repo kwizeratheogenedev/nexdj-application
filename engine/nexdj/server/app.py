@@ -19,12 +19,12 @@ from .. import __version__
 from ..analysis.analyzer import AnalysisCache, TrackAnalysis
 from ..audio.io import SUPPORTED_EXTENSIONS, encode_mp3, write_wav
 from ..jobs import JobManager
-from ..mixing.mixer import MixPlan, create_mix, describe, overall, regenerate
+from ..mixing.mixer import MixPlan, create_mix, describe, edit_transition, overall, regenerate, render_key
 from ..mixing.styles import ENERGY_CURVES, SONG_FX_GAPS, STYLES, TYPE_LABELS, MixSettings
 from ..paths import data_dir
 from ..project import ProjectStore, safe_name
 from ..quality.checker import grade
-from ..render.renderer import SourceCache, render_mix, render_transition
+from ..render.renderer import SourceCache, render_mix, render_transition, update_mix
 
 app = FastAPI(title="NexDJ Music engine", version=__version__)
 app.add_middleware(
@@ -82,11 +82,36 @@ def _view(proj: dict) -> dict:
             v["timeline"] = None
     job = jobs.active(proj["id"])
     v["job"] = job.to_dict() if job else None
+    h = v.pop("history", None) or {}
+    v["history"] = {"undo": h["undo"][-1]["label"] if h.get("undo") else None,
+                    "redo": h["redo"][-1]["label"] if h.get("redo") else None}
+    if v.get("render") and proj.get("plan"):
+        key = v["render"].get("key")
+        v["render"] = dict(v["render"], stale=bool(key) and key != render_key(MixPlan.from_dict(proj["plan"])))
     return v
 
 
 def _invalidate_render(proj: dict) -> None:
     proj["render"] = None
+
+
+HISTORY_MAX = 30
+
+
+def _set_plan(proj: dict, plan: dict, label: str, settings: dict | None = None) -> None:
+    """Change the project's plan and remember the old one for undo.
+
+    The rendered audio is kept: the view marks it out of date, and the next render only
+    redoes the part that changed (or nothing, if an undo brings back the rendered plan).
+    """
+    h = proj.get("history") or {"undo": [], "redo": []}
+    if proj.get("plan"):
+        h["undo"] = (h.get("undo", []) + [{"label": label, "plan": proj["plan"], "settings": proj.get("settings")}])[-HISTORY_MAX:]
+    h["redo"] = []
+    proj["history"] = h
+    proj["plan"] = plan
+    if settings is not None:
+        proj["settings"] = settings
 
 
 # ---------------------------------------------------------------- meta
@@ -213,6 +238,7 @@ def remove_track(pid: str, tid: str):
             raise HTTPException(404, "Song not in project")
         if proj.get("plan") and removed and removed[0].get("fingerprint") in proj["plan"]["order"]:
             proj["plan"] = None
+            proj["history"] = None
             _invalidate_render(proj)
         media = store.path(pid) / "media"
         for t in removed:
@@ -398,9 +424,7 @@ def make_mix(pid: str, body: MixRequest):
         _, plan = create_mix(tracks, settings, progress, sources, locked)
 
         def save(p):
-            p["settings"] = settings.to_dict()
-            p["plan"] = plan.to_dict()
-            _invalidate_render(p)
+            _set_plan(p, plan.to_dict(), "Re-create mix" if p.get("plan") else "Create mix", settings.to_dict())
         store.update(pid, save)
         return {"quality": plan.quality}
 
@@ -430,10 +454,7 @@ def regen_transition(pid: str, idx: int, body: RegenRequest | None = None):
         tracks = _ordered_tracks(p)
         plan = regenerate(tracks, MixPlan.from_dict(p["plan"]), idx, sources, overrides)
 
-        def save(pp):
-            pp["plan"] = plan.to_dict()
-            _invalidate_render(pp)
-        store.update(pid, save)
+        store.update(pid, lambda pp: _set_plan(pp, plan.to_dict(), f"Regenerate transition {idx + 1}"))
         t = plan.transitions[idx]
         return {"score": t.score, "grade": grade(t.score)}
 
@@ -442,6 +463,78 @@ def regen_transition(pid: str, idx: int, body: RegenRequest | None = None):
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"job": job.to_dict()}
+
+
+class EditRequest(BaseModel):
+    type: str | None = None
+    bars: int | None = None
+    a_out_bar: int | None = None
+    b_in_bar: int | None = None
+    nudge_ms: float | None = None    # sent as null = line the beats up automatically
+
+
+@app.post("/api/projects/{pid}/transitions/{idx}/edit")
+def edit_transition_api(pid: str, idx: int, body: EditRequest):
+    """Set a transition by hand: type, length, where A leaves, where B comes in, beat nudge."""
+    proj = _project(pid)
+    if not proj.get("plan"):
+        raise HTTPException(400, "Create a mix first")
+    if not 0 <= idx < len(proj["plan"]["transitions"]):
+        raise HTTPException(404, "No such transition")
+    if jobs.active(pid):
+        raise HTTPException(409, "Something is already running for this project")
+    edit = body.model_dump(exclude_unset=True)
+    edit = {k: v for k, v in edit.items() if v is not None or k == "nudge_ms"}
+    # check it now, so a bad request gets a clear answer instead of a failed job
+    tracks = _ordered_tracks(proj)
+    try:
+        from ..mixing.plan import build_transition
+        cur = MixPlan.from_dict(proj["plan"]).transitions
+        t = cur[idx]
+        ttype = edit.get("type") or t.type
+        bars = edit.get("bars") or t.bars or MixSettings.from_dict(proj["plan"]["settings"]).bars
+        build_transition(tracks[idx], tracks[idx + 1], cur[idx - 1] if idx else None, ttype, int(bars),
+                         int(edit.get("a_out_bar", t.a_out_bar)), int(edit.get("b_in_bar", t.b_in_bar)),
+                         float(edit.get("nudge_ms") or 0.0))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    def work(progress):
+        progress(0.1, f"Applying your transition {idx + 1}")
+        p = store.load(pid)
+        plan = edit_transition(_ordered_tracks(p), MixPlan.from_dict(p["plan"]), idx, edit, sources)
+        store.update(pid, lambda pp: _set_plan(pp, plan.to_dict(), f"Edit transition {idx + 1}"))
+        t = plan.transitions[idx]
+        return {"score": t.score, "grade": grade(t.score)}
+
+    return {"job": jobs.submit("edit", work, pid).to_dict()}
+
+
+def _step_history(pid: str, frm: str, to: str) -> dict:
+    if jobs.active(pid):
+        raise HTTPException(409, "Something is already running for this project")
+
+    def fn(p):
+        h = p.get("history") or {}
+        if not h.get(frm):
+            raise HTTPException(400, f"Nothing to {frm}")
+        e = h[frm].pop()
+        h.setdefault(to, []).append({"label": e["label"], "plan": p["plan"], "settings": p.get("settings")})
+        p["plan"], p["settings"] = e["plan"], e["settings"]
+        p["history"] = h
+    return _view(store.update(pid, fn))
+
+
+@app.post("/api/projects/{pid}/undo")
+def undo(pid: str):
+    _project(pid)
+    return _step_history(pid, "undo", "redo")
+
+
+@app.post("/api/projects/{pid}/redo")
+def redo(pid: str):
+    _project(pid)
+    return _step_history(pid, "redo", "undo")
 
 
 class LockRequest(BaseModel):
@@ -453,7 +546,9 @@ def lock_transition(pid: str, idx: int, body: LockRequest):
     def fn(p):
         if not p.get("plan") or not 0 <= idx < len(p["plan"]["transitions"]):
             raise HTTPException(404, "No such transition")
-        p["plan"]["transitions"][idx]["locked"] = body.locked
+        plan = json.loads(json.dumps(p["plan"]))
+        plan["transitions"][idx]["locked"] = body.locked
+        _set_plan(p, plan, f"{'Lock' if body.locked else 'Unlock'} transition {idx + 1}")
     return _view(store.update(pid, fn))
 
 
@@ -494,11 +589,26 @@ def render(pid: str):
         plan = MixPlan.from_dict(p["plan"])
         rdir = store.path(pid) / "renders"
         wav = rdir / "mix.wav"
-        render_mix(tracks, plan.transitions, wav, lambda x, m: progress(x * 0.85, m), SourceCache(size=2),
-                   song_effects=plan.song_effects)
-        progress(0.9, "Making preview MP3")
-        encode_mp3(wav, rdir / "mix.mp3", bitrate="192k")
-        info = {"wav": "mix.wav", "mp3": "mix.mp3", "rendered": time.time(), "quality": overall(plan)}
+        rendered_plan = rdir / "rendered_plan.json"
+        partial = None
+        if p.get("render") and wav.exists() and rendered_plan.exists():
+            old = MixPlan.from_dict(json.loads(rendered_plan.read_text("utf-8")))
+            if old.order == plan.order:
+                rendered_plan.unlink()  # if this is interrupted, the next render is a full one
+                partial = update_mix(tracks, old.transitions, old.song_effects, plan.transitions, plan.song_effects,
+                                     wav, lambda x, m: progress(x * 0.85, m), SourceCache(size=2))
+                if partial is None:
+                    progress(0.0, "Rendering the whole mix")
+        if partial is None:
+            rendered_plan.unlink(missing_ok=True)
+            render_mix(tracks, plan.transitions, wav, lambda x, m: progress(x * 0.85, m), SourceCache(size=2),
+                       song_effects=plan.song_effects)
+        if partial is None or partial.get("changed") or not (rdir / "mix.mp3").exists():
+            progress(0.9, "Making preview MP3")
+            encode_mp3(wav, rdir / "mix.mp3", bitrate="192k")
+        rendered_plan.write_text(json.dumps(plan.to_dict()), "utf-8")
+        info = {"wav": "mix.wav", "mp3": "mix.mp3", "rendered": time.time(), "quality": overall(plan),
+                "key": render_key(plan), "partial": partial}
         store.update(pid, lambda pp: pp.update(render=info))
         return info
 
@@ -527,6 +637,8 @@ def export(pid: str, body: ExportRequest):
     proj = _project(pid)
     if not proj.get("render"):
         raise HTTPException(400, "Render the mix first")
+    if _view(proj)["render"].get("stale"):
+        raise HTTPException(400, "The mix changed since it was rendered. Update the audio first.")
     if body.format not in ("mp3", "wav"):
         raise HTTPException(400, "Format must be mp3 or wav")
     if body.bitrate not in ("128k", "192k", "256k", "320k"):
@@ -570,3 +682,51 @@ def tracklist(pid: str):
     d = describe(_ordered_tracks(proj), MixPlan.from_dict(proj["plan"]))
     lines = [f"{int(s['start'] // 60):02d}:{int(s['start'] % 60):02d}  {s['title']}" for s in d["songs"]]
     return {"text": "\n".join(lines)}
+
+
+# ---------------------------------------------------------------- presets (your own saved settings)
+def _presets_file() -> Path:
+    return data_dir() / "presets.json"
+
+
+def _load_presets() -> list[dict]:
+    try:
+        return json.loads(_presets_file().read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+class PresetRequest(BaseModel):
+    settings: dict
+
+
+@app.get("/api/presets")
+def list_presets():
+    return _load_presets()
+
+
+@app.put("/api/presets/{name}")
+def save_preset(name: str, body: PresetRequest):
+    name = name.strip()[:60]
+    if not name:
+        raise HTTPException(400, "Give the preset a name")
+    try:
+        settings = MixSettings.from_dict(body.settings).to_dict()
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    settings.pop("keep_order", None)
+    settings.pop("extra", None)
+    presets = [p for p in _load_presets() if p["name"] != name] + [{"name": name, "settings": settings}]
+    tmp = _presets_file().with_suffix(".tmp")
+    tmp.write_text(json.dumps(presets, ensure_ascii=False, indent=1), "utf-8")
+    tmp.replace(_presets_file())
+    return presets
+
+
+@app.delete("/api/presets/{name}")
+def delete_preset(name: str):
+    presets = [p for p in _load_presets() if p["name"] != name]
+    tmp = _presets_file().with_suffix(".tmp")
+    tmp.write_text(json.dumps(presets, ensure_ascii=False, indent=1), "utf-8")
+    tmp.replace(_presets_file())
+    return presets
